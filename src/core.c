@@ -659,7 +659,6 @@ IRAM_ATTR static inline uint8_t* _PM_planeData(Protomatter_core* core) {
 static volatile uint16_t _PM_dim = 256;
 static volatile bool _PM_darkPending = false; // next interrupt: dark pause
 static volatile uint32_t _PM_darkTicks = 0;   // length of that pause
-static volatile uint32_t _PM_rowStartCycle = 0;
 
 void _PM_setBrightness(uint8_t b) {
   // 0..255 -> 1..256 (0 keeps a sliver of light: an OE pulse of 0 is a
@@ -667,18 +666,36 @@ void _PM_setBrightness(uint8_t b) {
   _PM_dim = (uint16_t)b + 1;
 }
 
-// Dark pause after the last plane: what the row would have taken at full
-// brightness minus what it took (planes that are bound by the load time don't
-// get shorter when dimmed). `endCycle` is when the last plane's light ends.
-IRAM_ATTR static inline uint32_t _PM_rowDarkTicks(Protomatter_core* core,
-                                                  uint32_t endCycle) {
-  uint32_t target =
-      (core->bitZeroPeriod * ((1u << core->numPlanes) - 1)) * _PM_cyclesPerTick;
-  uint32_t used = endCycle - _PM_rowStartCycle;
-  if (used >= target) {
-    return 0;
+// How long the handler spends on one bitplane (timer ticks) with `on` ticks
+// of LED time: a plane at least as long as a load is ended by the timer and
+// lasts exactly `on`; a shorter one is shown while the next plane loads, so
+// it lasts at least the load. At full brightness a short last plane is
+// clamped to the timer minimum instead.
+IRAM_ATTR static inline uint32_t _PM_planeSlot(uint32_t on, bool clampLast) {
+  const uint32_t loadTicks = _PM_loadTicks + _PM_SHORT_PLANE_MARGIN;
+  if (on >= loadTicks) {
+    return on;
   }
-  return (target - used) / _PM_cyclesPerTick;
+  if (clampLast) {
+    return loadTicks;
+  }
+  return (on > _PM_loadTicks) ? on : _PM_loadTicks;
+}
+
+// Dark pause after the last plane, so a dimmed row lasts as long as an
+// undimmed one: the sum over all planes of (undimmed slot - dimmed slot).
+// Planes bound by the load time last the same in both and cancel out,
+// overhead included, so the refresh rate doesn't change when dimming.
+IRAM_ATTR static inline uint32_t _PM_rowDarkTicks(Protomatter_core* core,
+                                                  uint32_t dim) {
+  uint32_t full = 0, dimmed = 0;
+  for (uint8_t p = 0; p < core->numPlanes; p++) {
+    const bool last = (p == core->numPlanes - 1);
+    const uint32_t period = core->bitZeroPeriod << p;
+    full += _PM_planeSlot(period, last);
+    dimmed += _PM_planeSlot((uint32_t)(((uint64_t)period * dim) >> 8), false);
+  }
+  return (full > dimmed) ? (full - dimmed) : 0;
 }
 
 IRAM_ATTR void _PM_row_handler(Protomatter_core* core) {
@@ -703,7 +720,6 @@ IRAM_ATTR void _PM_row_handler(Protomatter_core* core) {
 
   if (prevPlane == 0) { // Plane 0 just finished loading
     _PM_selectRow(core);
-    _PM_rowStartCycle = _PM_cycleCount();
   }
 
   const uint32_t dim = _PM_dim;
@@ -725,8 +741,23 @@ IRAM_ATTR void _PM_row_handler(Protomatter_core* core) {
       // here at full brightness, so the interrupt returns at least once
       // per row.)
       if (period < loadTicks) {
-        period = loadTicks;
-        cycles = period * _PM_cyclesPerTick;
+        // Last plane at full brightness, but shorter than the load (very
+        // long chains, or a load-time spike). Keep its nominal LED on time,
+        // so the binary weighting of the planes stays right, and finish
+        // the load dark. The timer still ends it, so the interrupt returns.
+        _PM_timerStart(core, loadTicks - _PM_SHORT_PLANE_LEAD);
+        uint32_t t0 = _PM_cycleCount();
+        _PM_blastStart(core, data);
+        _PM_clearReg(core->oe); // Enable LED output
+        uint32_t on = _PM_cycleCount();
+        while ((uint32_t)(_PM_cycleCount() - on) < cycles)
+          ;
+        _PM_setReg(core->oe); // Disable LED output
+        _PM_blastWait(core);
+        // The on time is shorter than the load here, so this still
+        // measures the load (or slightly more), and a spike decays.
+        _PM_updateLoadTicks(_PM_cycleCount() - t0);
+        return;
       }
       _PM_timerStart(core, period - _PM_SHORT_PLANE_LEAD);
       _PM_clearReg(core->oe); // Enable LED output
@@ -737,7 +768,7 @@ IRAM_ATTR void _PM_row_handler(Protomatter_core* core) {
       _PM_blastWait(core);
       _PM_updateLoadTicks(_PM_cycleCount() - t0);
       if (last && dim < 256) {
-        uint32_t dark = _PM_rowDarkTicks(core, t0 + cycles);
+        uint32_t dark = _PM_rowDarkTicks(core, dim);
         if (dark >= _PM_SHORT_PLANE_MARGIN) {
           _PM_darkTicks = dark;
           _PM_darkPending = true;
@@ -756,7 +787,7 @@ IRAM_ATTR void _PM_row_handler(Protomatter_core* core) {
     _PM_blastWait(core);  // (Not timed: may include the wait above)
 
     if (last) { // Dimmed last plane: the dark pause ends the row (unlatched)
-      uint32_t dark = _PM_rowDarkTicks(core, _PM_cycleCount());
+      uint32_t dark = _PM_rowDarkTicks(core, dim);
       _PM_timerStart(core, dark > 40 ? dark : 40);
       return;
     }
